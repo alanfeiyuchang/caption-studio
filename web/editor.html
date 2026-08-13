@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>caption studio</title>
+<link rel="stylesheet" href="/editor.css">
+</head>
+<body>
+
+<header>
+  <h1>caption<span>studio</span></h1>
+  <span class="project" id="projectName">—</span>
+  <span class="langs" id="langs"></span>
+
+  <div class="spacer"></div>
+
+  <button id="btnSave" class="primary">Save</button>
+  <button id="btnExport">Export subtitles</button>
+  <button id="btnRender">Render video</button>
+  <div class="menu">
+    <button id="btnMore">Re-run…</button>
+    <div class="menu-body" id="moreMenu" hidden>
+      <label>Translate into
+        <select id="targetLang"></select>
+      </label>
+      <label>Engine
+        <select id="engine"></select>
+      </label>
+      <button id="btnTranslate">Translate captions</button>
+      <hr>
+      <label>Whisper model
+        <select id="model"></select>
+      </label>
+      <button id="btnCapture" class="danger">Re-capture (replaces all captions)</button>
+    </div>
+  </div>
+  <span id="status">loading…</span>
+</header>
+
+<main>
+  <section class="left">
+    <div class="stage" id="stage">
+      <video id="video" src="/video" preload="auto" playsinline></video>
+      <canvas id="overlay"></canvas>
+    </div>
+
+    <div class="transport">
+      <button id="btnPlay" title="Space">Play</button>
+      <input type="range" id="scrub" min="0" max="1000" step="1" value="0">
+      <span class="time" id="clock">0.00 / 0.00</span>
+    </div>
+    <p class="hint">
+      Drag a caption on the video to move it — <kbd>shift</kbd>-drag moves every caption.
+      <kbd>space</kbd> play/pause · <kbd>←</kbd><kbd>→</kbd> 1s · <kbd>⌘Z</kbd> undo
+    </p>
+  </section>
+
+  <aside class="panel">
+    <h2>Type</h2>
+    <div class="row"><label for="fontFamily">Font</label><select id="fontFamily"></select></div>
+    <div class="row"><label>Weight</label>
+      <span class="checks">
+        <label><input type="checkbox" id="bold"> Bold</label>
+        <label><input type="checkbox" id="italic"> Italic</label>
+      </span>
+    </div>
+    <div class="row"><label for="fontSize">Size</label><input type="number" id="fontSize" min="8" max="400" step="1"></div>
+    <div class="row"><label for="textColor">Colour</label><input type="color" id="textColor"></div>
+    <div class="row"><label for="lineSpacing">Line spacing</label><input type="number" id="lineSpacing" min="0.8" max="3" step="0.05"></div>
+    <div class="row"><label for="maxCharsPerLine">Wrap at</label><input type="number" id="maxCharsPerLine" min="8" max="200" step="1"></div>
+
+    <h2>Backing</h2>
+    <div class="row"><label for="mode">Style</label>
+      <select id="mode">
+        <option value="outline">Outline</option>
+        <option value="box">Box</option>
+        <option value="none">None</option>
+      </select>
+    </div>
+    <div data-mode="outline">
+      <div class="row"><label for="outlineColor">Outline</label><input type="color" id="outlineColor"></div>
+      <div class="row"><label for="outlineWidth">Width</label><input type="number" id="outlineWidth" min="0" max="40" step="1"></div>
+      <div class="row"><label for="shadowOpacity">Shadow</label><input type="number" id="shadowOpacity" min="0" max="1" step="0.05"></div>
+      <div class="row"><label for="shadowOffset">Offset</label><input type="number" id="shadowOffset" min="0" max="40" step="1"></div>
+    </div>
+    <div data-mode="box" hidden>
+      <div class="row"><label for="boxColor">Box</label><input type="color" id="boxColor"></div>
+      <div class="row"><label for="boxOpacity">Opacity</label><input type="number" id="boxOpacity" min="0" max="1" step="0.05"></div>
+      <div class="row"><label for="boxPadding">Padding</label><input type="number" id="boxPadding" min="0" max="120" step="1"></div>
+      <div class="row"><label for="boxRadius">Radius</label><input type="number" id="boxRadius" min="0" max="120" step="1"></div>
+    </div>
+
+    <h2>Position</h2>
+    <div class="row"><label for="align">Align</label>
+      <select id="align">
+        <option value="center">Center</option>
+        <option value="left">Left</option>
+        <option value="right">Right</option>
+      </select>
+    </div>
+    <div class="row"><label for="x">X</label><input type="number" id="x" step="1"></div>
+    <div class="row"><label for="y">Y from top</label><input type="number" id="y" step="1"></div>
+    <div class="row"><label>Presets</label>
+      <span class="checks">
+        <button class="mini" data-place="top">Top</button>
+        <button class="mini" data-place="middle">Middle</button>
+        <button class="mini" data-place="bottom">Bottom</button>
+      </span>
+    </div>
+    <p class="hint" id="dims">Coordinates are in video pixels.</p>
+  </aside>
+</main>
+
+<section class="caps">
+  <div class="caps-head">
+    <h2>Captions</h2>
+    <span class="muted" id="capCount"></span>
+    <div class="spacer"></div>
+    <button id="btnAdd">+ Add at playhead</button>
+    <button id="btnClearOverrides">Clear all overrides</button>
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th class="w-jump"></th>
+        <th class="w-time">Start</th>
+        <th class="w-time">End</th>
+        <th>Caption</th>
+        <th class="w-ovr" title="Overrides for this caption only">Size</th>
+        <th class="w-ovr">X</th>
+        <th class="w-ovr">Y</th>
+        <th class="w-del"></th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+</section>
+
+<div id="toast" hidden><pre id="toastBody"></pre><button id="toastClose">close</button></div>
+
+<script src="/editor.js"></script>
+</body>
+</html>

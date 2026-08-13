@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "caption-studio"
+version = "0.1.0"
+description = "Capture speech from a video, translate it, and edit the captions locally."
+requires-python = ">=3.9"
+dependencies = ["Pillow>=10.0"]
+
+[project.scripts]
+capstudio = "captionstudio.cli:main"
+
+[tool.setuptools]
+packages = ["captionstudio"]
+
+[tool.setuptools.package-data]
+captionstudio = []

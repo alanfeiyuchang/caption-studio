@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+
+# Per-video working directories: audio, overlay frames, renders.
+projects/*
+!projects/.gitkeep
+
+.DS_Store

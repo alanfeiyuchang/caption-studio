@@ -36,6 +36,41 @@ def language_name(code):
     return LANGUAGE_NAMES.get((code or "").lower(), code or "unknown")
 
 
+def default_transform(width, height):
+    """Identity: whole timeline, whole frame, no rotation.
+
+    The pipeline order is fixed everywhere — **trim, then crop, then rotate**.
+    `crop` is in source pixels on the unrotated frame, which is the frame you
+    are looking at when you draw the box. Rotation happens after, so the output
+    frame is the crop with its axes swapped for 90/270.
+    """
+    return {
+        "trim": {"start": 0.0, "end": None},   # end None = run to the source end
+        "rotate": 0,                            # 0 | 90 | 180 | 270, clockwise
+        "crop": {"x": 0, "y": 0, "w": int(width), "h": int(height)},
+    }
+
+
+def default_audio():
+    """Original sound untouched, no music."""
+    return {
+        "originalVolume": 1.0,   # 0 mutes the video's own audio
+        "music": None,           # {file, volume, loop, fadeIn, fadeOut}
+    }
+
+
+def default_music(filename):
+    """A bed sits well under speech at about a quarter, and fading the tail
+    stops the track being guillotined when the video ends."""
+    return {
+        "file": filename,
+        "volume": 0.25,
+        "loop": True,
+        "fadeIn": 1.0,
+        "fadeOut": 2.0,
+    }
+
+
 def default_style(width, height):
     """Style scaled to the video so defaults look right at any resolution."""
     size = max(16, round(height * 0.057))

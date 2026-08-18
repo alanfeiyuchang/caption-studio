@@ -57,7 +57,113 @@ class Project:
 
     @property
     def size(self):
+        """The source frame, before any transform."""
         return self.doc["source"]["width"], self.doc["source"]["height"]
+
+    # -- transform -------------------------------------------------------
+    #
+    # trim → crop → rotate, in that order, everywhere. Caption *positions* are
+    # in output pixels (what you see and what gets burned in); caption *times*
+    # stay in source seconds, so nudging the trim never rewrites the transcript.
+
+    @property
+    def transform(self):
+        """Filled in lazily so projects made before this existed still load."""
+        current = self.doc.get("transform")
+        if not current:
+            current = config.default_transform(*self.size)
+            self.doc["transform"] = current
+        return current
+
+    @property
+    def crop(self):
+        """Crop rect in source pixels, clamped to the frame and made even.
+
+        Odd widths break yuv420p chroma siting, and libx264 refuses them
+        outright — cheaper to round here than to fail three minutes into a burn.
+        """
+        width, height = self.size
+        box = self.transform.get("crop") or {}
+        x = max(0, min(int(box.get("x", 0)), width - 2))
+        y = max(0, min(int(box.get("y", 0)), height - 2))
+        w = max(2, min(int(box.get("w", width)), width - x))
+        h = max(2, min(int(box.get("h", height)), height - y))
+        return x - x % 2, y - y % 2, w - w % 2, h - h % 2
+
+    @property
+    def rotate(self):
+        try:
+            return int(self.transform.get("rotate", 0)) % 360 // 90 * 90
+        except (TypeError, ValueError):
+            return 0
+
+    @property
+    def output_size(self):
+        """The frame captions are positioned in: cropped, then rotated."""
+        _, _, w, h = self.crop
+        return (h, w) if self.rotate % 180 else (w, h)
+
+    @property
+    def trim(self):
+        """(start, end) in source seconds, clamped to the source duration."""
+        duration = float(self.doc["source"]["duration"])
+        window = self.transform.get("trim") or {}
+        start = max(0.0, float(window.get("start") or 0.0))
+        end = window.get("end")
+        end = duration if end in (None, "") else min(float(end), duration)
+        return start, max(start + 0.05, end)
+
+    @property
+    def output_duration(self):
+        start, end = self.trim
+        return end - start
+
+    # -- audio -----------------------------------------------------------
+
+    @property
+    def audio_settings(self):
+        """Lazily filled, like `transform`, so older projects still load."""
+        current = self.doc.get("audio")
+        if not current:
+            current = config.default_audio()
+            self.doc["audio"] = current
+        return current
+
+    @property
+    def original_volume(self):
+        try:
+            return max(0.0, min(4.0, float(self.audio_settings.get("originalVolume", 1.0))))
+        except (TypeError, ValueError):
+            return 1.0
+
+    @property
+    def music(self):
+        """The music settings, or None when there's no usable file on disk."""
+        track = self.audio_settings.get("music")
+        if not track or not track.get("file"):
+            return None
+        return track if self.music_file.is_file() else None
+
+    @property
+    def music_file(self):
+        track = self.audio_settings.get("music") or {}
+        return self.dir / str(track.get("file") or "")
+
+    def output_captions(self):
+        """Visible captions in output time: shifted by the trim, clipped to it.
+
+        A caption straddling a trim edge is kept and truncated rather than
+        dropped — the words are still spoken in the part you kept.
+        """
+        start, end = self.trim
+        out = []
+        for caption in self.visible_captions():
+            first = max(float(caption["start"]), start)
+            last = min(float(caption["end"]), end)
+            if last - first <= 1e-3:
+                continue
+            out.append({**caption, "start": first - start, "end": last - start})
+        return out
 
     # -- persistence -----------------------------------------------------
     def save(self):
@@ -77,7 +183,12 @@ class Project:
             raise ProjectError(f"No project.json in {path}")
         with open(file, encoding="utf-8") as fh:
             doc = json.load(fh)
-        return cls(path, doc)
+        project = cls(path, doc)
+        # Fill in anything a project made by an older version is missing, so
+        # everything downstream — the editor included — sees a complete document.
+        project.transform
+        project.audio_settings
+        return project
 
     @classmethod
     def create(cls, video, name=None, target_lang=None, copy_video=False):
@@ -112,6 +223,8 @@ class Project:
                 "audioCodec": info["audio_codec"],
             },
             "language": {"source": None, "target": target_lang or config.DEFAULT_TARGET_LANG},
+            "transform": config.default_transform(info["width"], info["height"]),
+            "audio": config.default_audio(),
             "style": config.default_style(info["width"], info["height"]),
             "captions": [],
         }

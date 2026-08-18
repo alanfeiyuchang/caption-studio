@@ -96,9 +96,11 @@ def build_overlays(project, quiet=False):
     for stale in project.overlays.glob("slice_*.png"):
         stale.unlink()
 
-    captions = project.visible_captions()
-    duration = float(project.doc["source"]["duration"])
-    size = project.size
+    # Output time and output pixels: the overlay has to match the frame the
+    # transform produces, not the frame that came off the camera.
+    captions = project.output_captions()
+    duration = project.output_duration
+    size = project.output_size
 
     cache = {}
     entries = []
@@ -128,6 +130,101 @@ def write_concat_list(entries, path):
     return path
 
 
+def source_chain(project):
+    """The crop/rotate filters applied to the source before the overlay lands.
+
+    Trim is *not* here — it's done with input seeking on the ffmpeg command, so
+    the audio is cut by exactly the same amount without a second filter.
+    """
+    filters = []
+    x, y, w, h = project.crop
+    if (x, y, w, h) != (0, 0, *project.size):
+        filters.append(f"crop={w}:{h}:{x}:{y}")
+
+    # transpose=1 is 90° clockwise, transpose=2 is 90° counter-clockwise. The
+    # editor's canvas preview rotates the same way; change one, change both.
+    rotate = project.rotate
+    if rotate == 90:
+        filters.append("transpose=1")
+    elif rotate == 180:
+        filters.append("transpose=1,transpose=1")
+    elif rotate == 270:
+        filters.append("transpose=2")
+
+    filters.append("setsar=1")
+    return ",".join(filters)
+
+
+def audio_plan(project, trimmed):
+    """Work out the audio inputs, filters and mapping.
+
+    Four shapes, in rising order of work: leave it alone, re-level the original,
+    music only (original muted or absent), or the two mixed together.
+
+    Returns (input_args, filter_chunks, map_arg, codec_args).
+    """
+    has_original = bool(project.doc["source"].get("hasAudio"))
+    volume = project.original_volume
+    music = project.music
+    duration = project.output_duration
+    keeps_original = has_original and volume > 0.001
+
+    # Nothing to do — hand the stream through untouched, which is both faster
+    # and lossless. A trim still forces a re-encode; a mid-GOP cut would
+    # desync a copied stream.
+    if not music and abs(volume - 1.0) < 1e-3:
+        codec = (["-c:a", "aac", "-b:a", "192k"] if trimmed
+                 else (["-c:a", "copy"] if project.doc["source"].get("audioCodec") == "aac"
+                       else ["-c:a", "aac", "-b:a", "192k"]))
+        return [], [], "0:a?", codec
+
+    if not has_original and not music:
+        return [], [], None, []
+
+    inputs, chunks, sources = [], [], []
+
+    if keeps_original:
+        chunks.append(f"[0:a]volume={volume:.4f}[a0]")
+        sources.append("[a0]")
+
+    if music:
+        # Looping is an input option, so the decoder repeats the file rather
+        # than the filter graph holding the whole thing in memory.
+        if music.get("loop", True):
+            inputs += ["-stream_loop", "-1"]
+        inputs += ["-t", f"{duration:.3f}", "-i", str(project.music_file)]
+
+        index = 2  # 0 = video, 1 = the caption overlay concat
+        gain = max(0.0, min(4.0, float(music.get("volume", 0.25))))
+        fade_in = max(0.0, float(music.get("fadeIn", 0) or 0))
+        fade_out = max(0.0, float(music.get("fadeOut", 0) or 0))
+
+        # apad before atrim so a track shorter than the video is padded with
+        # silence rather than ending the mix early; fades go after, so their
+        # timings are measured against the final length.
+        steps = [f"volume={gain:.4f}", "apad", f"atrim=0:{duration:.3f}"]
+        if fade_in > 0:
+            steps.append(f"afade=t=in:st=0:d={min(fade_in, duration):.3f}")
+        if fade_out > 0 and duration > fade_out:
+            steps.append(f"afade=t=out:st={duration - fade_out:.3f}:d={fade_out:.3f}")
+        steps.append("asetpts=N/SR/TB")
+        chunks.append(f"[{index}:a]{','.join(steps)}[a1]")
+        sources.append("[a1]")
+
+    if not sources:
+        return inputs, [], None, []
+
+    if len(sources) == 1:
+        # One source: relabel it rather than running a pointless mixer.
+        chunks[-1] = chunks[-1].rsplit("[", 1)[0] + "[aout]"
+    else:
+        # normalize=0 matters — amix halves every input by default, which would
+        # quietly duck the narration the moment music is added.
+        chunks.append(f"{''.join(sources)}amix=inputs=2:duration=longest:normalize=0[aout]")
+
+    return inputs, chunks, "[aout]", ["-c:a", "aac", "-b:a", "192k"]
+
+
 def burn(project, out_path=None, crf=18, preset="medium", quiet=False):
     """Composite the captions onto the video."""
     media.require("ffmpeg")
@@ -142,24 +239,39 @@ def burn(project, out_path=None, crf=18, preset="medium", quiet=False):
 
     list_file = write_concat_list(entries, project.overlays / "timeline.ffconcat")
     fps = project.doc["source"].get("fps") or 30
-    width, height = project.size
+    width, height = project.output_size
     audio_codec = project.doc["source"].get("audioCodec")
+    start, _ = project.trim
+    duration = project.output_duration
 
-    graph = (
-        f"[1:v]fps={fps},scale={width}:{height},format=rgba[ov];"
-        f"[0:v][ov]overlay=0:0:eof_action=pass:format=auto,format=yuv420p[v]"
-    )
+    # Cropping re-encodes the picture anyway, but a trim that starts mid-GOP
+    # would desync a copied audio stream, so re-encode audio whenever we cut.
+    trimmed = start > 1e-3 or duration < float(project.doc["source"]["duration"]) - 1e-3
+    music_inputs, audio_chunks, audio_map, audio_args = audio_plan(project, trimmed)
 
-    audio_args = ["-c:a", "copy"] if audio_codec == "aac" else ["-c:a", "aac", "-b:a", "192k"]
+    graph = ";".join([
+        f"[0:v]{source_chain(project)}[base]",
+        f"[1:v]fps={fps},scale={width}:{height},format=rgba[ov]",
+        f"[base][ov]overlay=0:0:eof_action=pass:format=auto,format=yuv420p[v]",
+        *audio_chunks,
+    ])
 
     cmd = ["ffmpeg", "-y", "-v", "error"]
     if not quiet:
         cmd.append("-stats")
+    # -ss before -i seeks accurately and cheaply, and resets output timestamps
+    # to zero — which is exactly the timeline the overlays were built on.
+    cmd += ["-ss", f"{start:.3f}", "-t", f"{duration:.3f}"]
     cmd += [
         "-i", str(source),
         "-f", "concat", "-safe", "0", "-i", str(list_file),
+        *music_inputs,
         "-filter_complex", graph,
-        "-map", "[v]", "-map", "0:a?",
+        "-map", "[v]",
+    ]
+    if audio_map:
+        cmd += ["-map", audio_map]
+    cmd += [
         "-c:v", "libx264", "-crf", str(crf), "-preset", preset,
         "-pix_fmt", "yuv420p", "-movflags", "+faststart",
         *audio_args,

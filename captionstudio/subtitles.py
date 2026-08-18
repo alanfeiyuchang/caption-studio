@@ -1,4 +1,9 @@
-"""Subtitle file exporters: .ass (styled), .srt and .vtt (plain)."""
+"""Subtitle file exporters: .ass (styled), .srt and .vtt (plain).
+
+Times and coordinates are the *output* ones — shifted by the trim and
+sized to the cropped, rotated frame — so a sidecar file always lines up
+with the video the renderer produces.
+"""
 
 from .layout import hex_rgb, prop, wrap
 
@@ -31,7 +36,7 @@ def write_ass(project, path=None):
     """Styled subtitles. Position and per-caption size overrides are preserved."""
     path = path or project.output(".ass")
     style = project.style
-    width, height = project.size
+    width, height = project.output_size
     align = ALIGN_CODES[style["align"]]
     boxed = style["mode"] == "box"
     outlined = style["mode"] == "outline"
@@ -60,7 +65,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
     rows = []
-    for caption in project.visible_captions():
+    for caption in project.output_captions():
         text = "\\N".join(wrap(caption["text"], prop(caption, style, "maxCharsPerLine")))
         tags = f"\\an{align}\\pos({prop(caption, style, 'x')},{prop(caption, style, 'y')})"
         size = int(prop(caption, style, "fontSize"))
@@ -77,7 +82,7 @@ def write_srt(project, path=None):
     path = path or project.output(".srt")
     style = project.style
     blocks = []
-    for n, caption in enumerate(project.visible_captions(), start=1):
+    for n, caption in enumerate(project.output_captions(), start=1):
         text = "\n".join(wrap(caption["text"], prop(caption, style, "maxCharsPerLine")))
         blocks.append(f"{n}\n{_clock(caption['start'], ',')} --> "
                       f"{_clock(caption['end'], ',')}\n{text}\n")
@@ -89,7 +94,7 @@ def write_vtt(project, path=None):
     path = path or project.output(".vtt")
     style = project.style
     blocks = ["WEBVTT\n"]
-    for caption in project.visible_captions():
+    for caption in project.output_captions():
         text = "\n".join(wrap(caption["text"], prop(caption, style, "maxCharsPerLine")))
         blocks.append(f"{_clock(caption['start'], '.')} --> "
                       f"{_clock(caption['end'], '.')}\n{text}\n")

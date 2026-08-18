@@ -12,6 +12,7 @@ import re
 import threading
 import traceback
 import uuid
+from pathlib import Path
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -92,6 +93,12 @@ def make_handler(project, jobs):
                     return self.send_static(config.WEB_ROOT / "editor.html")
                 if path == "/video":
                     return self.serve_video()
+                if path == "/music":
+                    track = project.music_file
+                    if not (project.audio_settings.get("music") and track.is_file()):
+                        return self.send_bytes(404, b"no music")
+                    ctype = mimetypes.guess_type(str(track))[0] or "audio/mpeg"
+                    return self.send_bytes(200, track.read_bytes(), ctype)
                 if path == "/api/project":
                     return self.send_json(project.doc)
                 if path == "/api/fonts":
@@ -159,6 +166,12 @@ def make_handler(project, jobs):
         # -- POST ------------------------------------------------------
         def do_POST(self):
             path = self.path.split("?")[0]
+
+            # The music upload is raw bytes, not JSON — handle it before the
+            # body gets parsed as a document.
+            if path == "/api/music":
+                return self.handle_music_upload()
+
             try:
                 payload = self.read_json()
             except json.JSONDecodeError as exc:
@@ -180,6 +193,13 @@ def make_handler(project, jobs):
                     job = jobs.start("translate", lambda: translate.translate_project(
                         project, target_lang=target, engine=engine))
                     return self.send_json({"job": job})
+                if path == "/api/music/remove":
+                    track = project.music_file
+                    if project.audio_settings.get("music") and track.is_file():
+                        track.unlink(missing_ok=True)
+                    project.audio_settings["music"] = None
+                    project.save()
+                    return self.send_json({"music": None})
                 if path == "/api/capture":
                     model = payload.get("model") or config.DEFAULT_MODEL
                     language = payload.get("language") or "auto"
@@ -190,11 +210,50 @@ def make_handler(project, jobs):
             except Exception as exc:
                 return self.send_bytes(500, f"{type(exc).__name__}: {exc}".encode())
 
+        def handle_music_upload(self):
+            """Raw bytes in, one music file per project on disk.
+
+            The extension comes from the client's filename, but nothing else
+            does — the name is rewritten to `music.<ext>` so a hostile or merely
+            awkward filename can't escape the project directory.
+            """
+            length = int(self.headers.get("Content-Length", 0))
+            if not length:
+                return self.send_bytes(400, b"empty upload")
+            if length > 80 * 1024 * 1024:
+                return self.send_bytes(413, b"music file too large (80 MB limit)")
+
+            raw = self.headers.get("X-Filename") or "music.mp3"
+            suffix = "".join(c for c in Path(raw).suffix if c.isalnum() or c == ".")[:8]
+            if suffix.lower() not in (".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus"):
+                return self.send_bytes(400, b"unsupported audio type")
+
+            for stale in project.dir.glob("music.*"):
+                stale.unlink(missing_ok=True)
+
+            target = project.dir / f"music{suffix.lower()}"
+            target.write_bytes(self.rfile.read(length))
+
+            settings = project.audio_settings
+            existing = settings.get("music") or {}
+            track = config.default_music(target.name)
+            # Keep whatever levels were already dialled in when swapping tracks.
+            for key in ("volume", "loop", "fadeIn", "fadeOut"):
+                if key in existing:
+                    track[key] = existing[key]
+            settings["music"] = track
+            project.save()
+            return self.send_json({"music": track, "originalName": Path(raw).name})
+
         def handle_save(self, payload):
             if not isinstance(payload, dict) or "captions" not in payload:
                 return self.send_bytes(400, b"expected a project document")
             project.doc["style"] = payload.get("style", project.doc["style"])
             project.doc["captions"] = payload["captions"]
+            if "transform" in payload:
+                project.doc["transform"] = payload["transform"]
+            if "audio" in payload:
+                project.doc["audio"] = payload["audio"]
             if "language" in payload:
                 project.doc["language"] = payload["language"]
             project.save()

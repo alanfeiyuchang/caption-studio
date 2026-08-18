@@ -17,16 +17,23 @@
 /* `hidden` must win over the display rules below. */
 [hidden] { display: none !important; }
 
+/* The app fills the viewport and never scrolls as a whole. Only two things
+   scroll: the side panel and the caption table. Everything else — the header,
+   the video, the transport — stays put, so the preview doesn't wander off the
+   top of the screen while you're editing a line at the bottom. */
+html, body { height: 100%; }
 body {
   margin: 0;
   background: var(--bg);
   color: var(--fg);
   font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  display: flex; flex-direction: column;
+  overflow: hidden;
 }
 
 /* ---------- header ---------- */
 header {
-  position: sticky; top: 0; z-index: 20;
+  flex: none; z-index: 20;
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   padding: 10px 16px;
   background: var(--panel);
@@ -66,22 +73,52 @@ button.mini { padding: 4px 9px; font-size: 11px; }
 .menu-body hr { border: none; border-top: 1px solid var(--line); margin: 4px 0; width: 100%; }
 
 /* ---------- layout ---------- */
+/* 4:1 — the panel lands at a quarter of the preview's width, clamped so it
+   stays usable on small screens and doesn't sprawl on large ones. */
 main {
-  display: grid; grid-template-columns: minmax(0, 1fr) 290px;
-  gap: 16px; padding: 16px; align-items: start;
+  flex: 1; min-height: 0;
+  display: flex; gap: 16px; padding: 16px 16px 12px;
 }
-@media (max-width: 1080px) { main { grid-template-columns: 1fr; } }
+.left { flex: 4; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.panel { flex: 1; min-width: 190px; max-width: 330px; }
 
-.stage { position: relative; background: #000; border-radius: var(--radius); overflow: hidden; line-height: 0; }
-.stage video { display: block; width: 100%; }
-.stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; }
+@media (max-width: 900px) {
+  main { flex-direction: column; }
+  .panel { max-width: none; }
+}
+
+/* The preview takes whatever height is left and centres the frame in it, so a
+   portrait crop doesn't blow the layout open. */
+.stagewrap {
+  flex: 1; min-height: 0;
+  display: flex; align-items: center; justify-content: center;
+}
+.stage {
+  position: relative; background: #000; border-radius: var(--radius);
+  overflow: hidden; line-height: 0; max-width: 100%; max-height: 100%;
+}
+/* The canvas draws the frame itself now — crop and rotation have to be visible
+   in the preview, and only the canvas can show them honestly. The video sits
+   behind it purely as the decode source, fully covered. */
+.stage video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; }
+.stage canvas {
+  position: relative; display: block; cursor: grab;
+  max-width: 100%; max-height: 100%; width: auto; height: auto;
+}
 .stage canvas.dragging { cursor: grabbing; }
+.stage.cropping canvas { cursor: crosshair; }
 
-.transport { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
-.transport input[type=range] { flex: 1; accent-color: var(--accent); }
+.transport { flex: none; display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+.scrubwrap { flex: 1; }
+.transport input[type=range] { width: 100%; accent-color: var(--accent); display: block; }
+
+/* A thin ribbon under the scrubber showing what survives the trim. */
+.trimbar { position: relative; height: 4px; border-radius: 2px; background: var(--sunk); margin-top: 2px; }
+.trimbar .keep { position: absolute; top: 0; bottom: 0; border-radius: 2px; background: var(--accent); opacity: .75; }
+.crop-hint { color: var(--accent); }
 .time { font-variant-numeric: tabular-nums; color: var(--muted); min-width: 104px; text-align: right; }
 
-.hint { color: var(--muted); font-size: 11.5px; margin: 8px 0 0; }
+.hint { flex: none; color: var(--muted); font-size: 11.5px; margin: 8px 0 0; }
 kbd {
   background: var(--sunk); border: 1px solid var(--line); border-radius: 4px;
   padding: 1px 5px; font: inherit; font-size: 10.5px;
@@ -90,14 +127,35 @@ kbd {
 /* ---------- side panel ---------- */
 .panel {
   background: var(--panel); border: 1px solid var(--line);
-  border-radius: var(--radius); padding: 12px 14px;
+  border-radius: var(--radius); padding: 6px 12px 12px;
+  overflow-y: auto; overscroll-behavior: contain;
 }
-.panel h2 {
+
+/* Foldable sections. <details> does the work — no state to keep in sync, and
+   the browser remembers nothing, which is the honest default for a panel whose
+   contents change meaning with the project. */
+.sect { border-bottom: 1px solid var(--line); }
+.sect:last-of-type { border-bottom: none; }
+.sect > summary {
+  list-style: none; cursor: pointer; user-select: none;
+  display: flex; align-items: center; gap: 6px;
   font-size: 10.5px; text-transform: uppercase; letter-spacing: .09em;
-  color: var(--muted); font-weight: 600; margin: 14px 0 9px;
+  color: var(--muted); font-weight: 600; padding: 10px 0 9px;
 }
-.panel h2:first-child { margin-top: 0; }
-.row { display: grid; grid-template-columns: 88px 1fr; align-items: center; gap: 8px; margin-bottom: 7px; }
+.sect > summary::-webkit-details-marker { display: none; }
+.sect > summary::before {
+  content: "›"; font-size: 13px; line-height: 1;
+  transition: transform .12s ease; transform: rotate(0deg);
+}
+.sect[open] > summary::before { transform: rotate(90deg); }
+.sect > summary:hover { color: var(--fg); }
+.sect > *:last-child { margin-bottom: 10px; }
+
+/* Narrow column: stack the label above the control rather than squeezing both. */
+.row { display: grid; grid-template-columns: 74px 1fr; align-items: center; gap: 8px; margin-bottom: 7px; }
+@media (max-width: 1180px) {
+  .row { grid-template-columns: 1fr; gap: 3px; }
+}
 .row label { color: var(--muted); font-size: 12px; }
 .row input, .row select {
   width: 100%; background: var(--sunk); color: var(--fg);
@@ -105,17 +163,37 @@ kbd {
   padding: 5px 7px; font: inherit; font-size: 12px;
 }
 .row input[type=color] { padding: 2px; height: 28px; cursor: pointer; }
+/* A volume slider with no number on it is a dial with no face — you cannot tell
+   a quiet bed from a silent one, which is exactly the question you ask when you
+   can't hear anything. */
+.slider { display: flex; align-items: center; gap: 8px; }
+.slider input[type=range] { flex: 1; min-width: 0; accent-color: var(--accent); }
+.slider b {
+  font-weight: 600; font-size: 11px; color: var(--muted);
+  font-variant-numeric: tabular-nums; min-width: 34px; text-align: right;
+}
+.slider b.silent { color: var(--warn); }
+
 .checks { display: flex; gap: 10px; align-items: center; }
 .checks label { display: flex; align-items: center; gap: 4px; color: var(--fg); font-size: 12px; }
 
 /* ---------- captions table ---------- */
-.caps { margin: 0 16px 40px; }
-.caps-head { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+/* Fixed share of the window, scrolling inside itself. */
+.caps {
+  flex: none; height: 34vh; min-height: 160px;
+  margin: 0 16px 12px;
+  display: flex; flex-direction: column;
+  background: var(--panel); border: 1px solid var(--line);
+  border-radius: var(--radius); padding: 10px 12px;
+}
+.caps-head { flex: none; display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
 .caps-head h2 { font-size: 13px; margin: 0; }
 .muted { color: var(--muted); font-size: 12px; }
+.tablewrap { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 
 table { width: 100%; border-collapse: collapse; }
 th {
+  position: sticky; top: 0; z-index: 1; background: var(--panel);
   text-align: left; font-size: 10.5px; text-transform: uppercase; letter-spacing: .07em;
   color: var(--muted); font-weight: 600; padding: 7px 8px;
   border-bottom: 1px solid var(--line);

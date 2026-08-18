@@ -64,6 +64,13 @@ read from it, and it is plain JSON you can edit by hand.
   A blank override inherits the global value.
 - **Timing** — the Start / End columns, in seconds.
 - **Look** — font, colour, outline or box backing, wrap width, line spacing.
+- **Frame** — rotate in 90° steps, and crop by dragging a box over the video
+  (`Crop → Adjust`, <kbd>esc</kbd> to finish) or by typing the numbers.
+- **Trim** — `Set in` / `Set out` cut the video at the playhead, or type the
+  seconds. The ribbon under the scrubber shows what survives.
+- **Audio** — mute or re-level the original, and drop in a music bed with its
+  own level, looping and fades. The preview mixes both, so you can hear the
+  balance before rendering.
 - <kbd>space</kbd> play/pause · <kbd>←</kbd><kbd>→</kbd> step 1s ·
   <kbd>⌘S</kbd> save · <kbd>⌘Z</kbd> undo
 
@@ -71,7 +78,41 @@ read from it, and it is plain JSON you can edit by hand.
 different whisper model. Both run as background jobs with a progress log.
 
 The canvas preview uses the same wrap, anchor and stroke maths as the renderer,
-so what you see is what gets burned in.
+so what you see is what gets burned in. It draws the video frame itself rather
+than layering over a `<video>` element — a crop and a rotation have to be
+visible in the preview, and only the canvas can show them honestly.
+
+### The transform
+
+Always applied in this order: **trim, then crop, then rotate.**
+
+- `crop` is in source pixels on the *unrotated* frame — the frame you are
+  looking at while you drag the box. Rotation happens after, so a 90° turn
+  swaps the output's axes.
+- Caption **positions** are in output pixels. Changing the frame rescales them
+  with it, so a crop never strands a caption outside the picture.
+- Caption **times** stay in source seconds. The trim is applied when rendering
+  and exporting, so moving it never rewrites the transcript — and the exported
+  `.srt` / `.ass` / `.vtt` are shifted to match the trimmed video.
+- Crop dimensions are forced even. libx264 refuses odd ones in `yuv420p`, and
+  finding that out mid-render helps nobody.
+
+### Audio
+
+One music file per project, copied into the project directory as `music.<ext>`
+(the uploaded name is discarded, so an awkward one can't escape the folder).
+
+- The bed is laid against the **output** timeline — it starts where the trim
+  starts, not where the source does.
+- `Repeat to fill` loops a short track to cover the video; a track longer than
+  the video is cut, and a short one without looping is padded with silence
+  rather than ending the mix early.
+- The mixer runs with `normalize=0`. ffmpeg's `amix` halves every input by
+  default, which would quietly duck the narration the moment music was added.
+- Levels above 1.0 are honoured in the render but preview at unity — an HTML
+  `<audio>` element cannot go past 1.0.
+- Muting the original with no music produces a file with no audio track at all,
+  which is what "silent" should mean.
 
 ## Translation engines
 

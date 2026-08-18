@@ -40,24 +40,100 @@
 
 <main>
   <section class="left">
-    <div class="stage" id="stage">
-      <video id="video" src="/video" preload="auto" playsinline></video>
-      <canvas id="overlay"></canvas>
+    <div class="stagewrap">
+      <div class="stage" id="stage">
+        <video id="video" src="/video" preload="auto" playsinline></video>
+        <audio id="music" preload="auto"></audio>
+        <canvas id="overlay"></canvas>
+      </div>
     </div>
 
     <div class="transport">
       <button id="btnPlay" title="Space">Play</button>
-      <input type="range" id="scrub" min="0" max="1000" step="1" value="0">
+      <div class="scrubwrap">
+        <input type="range" id="scrub" min="0" max="1000" step="1" value="0">
+        <div class="trimbar"><div class="keep" id="trimKeep"></div></div>
+      </div>
       <span class="time" id="clock">0.00 / 0.00</span>
     </div>
-    <p class="hint">
+    <p class="hint" id="hintDefault">
       Drag a caption on the video to move it — <kbd>shift</kbd>-drag moves every caption.
       <kbd>space</kbd> play/pause · <kbd>←</kbd><kbd>→</kbd> 1s · <kbd>⌘Z</kbd> undo
+    </p>
+    <p class="hint crop-hint" id="hintCrop" hidden>
+      Drag inside the box to move it, or a handle to resize. The rest of the frame is
+      what gets cut away. <kbd>esc</kbd> when you're done.
     </p>
   </section>
 
   <aside class="panel">
-    <h2>Type</h2>
+    <details class="sect" id="sectFrame">
+    <summary>Frame</summary>
+    <div class="row"><label>Rotate</label>
+      <span class="checks">
+        <button class="mini" data-rotate="-90" title="Rotate left">↺</button>
+        <button class="mini" data-rotate="90" title="Rotate right">↻</button>
+        <span class="muted" id="rotateLabel">0°</span>
+      </span>
+    </div>
+    <div class="row"><label>Crop</label>
+      <span class="checks">
+        <button class="mini" id="btnCropMode">Adjust</button>
+        <button class="mini" id="btnCropReset">Reset</button>
+      </span>
+    </div>
+    <div class="row"><label for="cropW">Width</label><input type="number" id="cropW" min="2" step="2"></div>
+    <div class="row"><label for="cropH">Height</label><input type="number" id="cropH" min="2" step="2"></div>
+    <div class="row"><label for="cropX">Left</label><input type="number" id="cropX" min="0" step="2"></div>
+    <div class="row"><label for="cropY">Top</label><input type="number" id="cropY" min="0" step="2"></div>
+    </details>
+
+    <details class="sect" id="sectTrim">
+    <summary>Trim</summary>
+    <div class="row"><label for="trimStart">Start</label><input type="number" id="trimStart" min="0" step="0.05"></div>
+    <div class="row"><label for="trimEnd">End</label><input type="number" id="trimEnd" min="0" step="0.05"></div>
+    <div class="row"><label>At playhead</label>
+      <span class="checks">
+        <button class="mini" id="btnTrimIn" title="Trim the start to here">Set in</button>
+        <button class="mini" id="btnTrimOut" title="Trim the end to here">Set out</button>
+        <button class="mini" id="btnTrimReset">Reset</button>
+      </span>
+    </div>
+    <p class="hint" id="outInfo"></p>
+    </details>
+
+    <details class="sect" id="sectAudio">
+    <summary>Audio</summary>
+    <div class="row"><label>Original</label>
+      <span class="checks">
+        <label><input type="checkbox" id="muteOriginal"> Mute</label>
+      </span>
+    </div>
+    <div class="row"><label for="origVolume">Level</label>
+      <span class="slider"><input type="range" id="origVolume" min="0" max="2" step="0.05"><b id="origVolumeOut">100%</b></span>
+    </div>
+    <div class="row"><label>Music</label>
+      <span class="checks">
+        <button class="mini" id="btnPickMusic">Choose…</button>
+        <button class="mini" id="btnMusicRemove">Remove</button>
+      </span>
+    </div>
+    <input type="file" id="musicFile" accept="audio/*" hidden>
+    <p class="hint" id="musicName">No music added.</p>
+    <div data-music hidden>
+      <div class="row"><label for="musicVolume">Level</label>
+        <span class="slider"><input type="range" id="musicVolume" min="0" max="2" step="0.05"><b id="musicVolumeOut">25%</b></span>
+      </div>
+      <div class="row"><label>Loop</label>
+        <span class="checks"><label><input type="checkbox" id="musicLoop"> Repeat to fill</label></span>
+      </div>
+      <div class="row"><label for="musicFadeIn">Fade in</label><input type="number" id="musicFadeIn" min="0" max="30" step="0.5"></div>
+      <div class="row"><label for="musicFadeOut">Fade out</label><input type="number" id="musicFadeOut" min="0" max="30" step="0.5"></div>
+    </div>
+    </details>
+
+    <details class="sect" id="sectType" open>
+    <summary>Type</summary>
     <div class="row"><label for="fontFamily">Font</label><select id="fontFamily"></select></div>
     <div class="row"><label>Weight</label>
       <span class="checks">
@@ -69,8 +145,10 @@
     <div class="row"><label for="textColor">Colour</label><input type="color" id="textColor"></div>
     <div class="row"><label for="lineSpacing">Line spacing</label><input type="number" id="lineSpacing" min="0.8" max="3" step="0.05"></div>
     <div class="row"><label for="maxCharsPerLine">Wrap at</label><input type="number" id="maxCharsPerLine" min="8" max="200" step="1"></div>
+    </details>
 
-    <h2>Backing</h2>
+    <details class="sect" id="sectBacking">
+    <summary>Backing</summary>
     <div class="row"><label for="mode">Style</label>
       <select id="mode">
         <option value="outline">Outline</option>
@@ -90,8 +168,10 @@
       <div class="row"><label for="boxPadding">Padding</label><input type="number" id="boxPadding" min="0" max="120" step="1"></div>
       <div class="row"><label for="boxRadius">Radius</label><input type="number" id="boxRadius" min="0" max="120" step="1"></div>
     </div>
+    </details>
 
-    <h2>Position</h2>
+    <details class="sect" id="sectPosition" open>
+    <summary>Position</summary>
     <div class="row"><label for="align">Align</label>
       <select id="align">
         <option value="center">Center</option>
@@ -109,6 +189,7 @@
       </span>
     </div>
     <p class="hint" id="dims">Coordinates are in video pixels.</p>
+    </details>
   </aside>
 </main>
 
@@ -120,6 +201,7 @@
     <button id="btnAdd">+ Add at playhead</button>
     <button id="btnClearOverrides">Clear all overrides</button>
   </div>
+  <div class="tablewrap">
   <table>
     <thead>
       <tr>
@@ -135,6 +217,7 @@
     </thead>
     <tbody id="rows"></tbody>
   </table>
+  </div>
 </section>
 
 <div id="toast" hidden><pre id="toastBody"></pre><button id="toastClose">close</button></div>

@@ -14,6 +14,8 @@ let meta = { engines: [], models: [], languages: {} };
 let activeIdx = -1;
 let drag = null;
 let dirty = false;
+let cropMode = false;
+let cropSizeBefore = null;
 const undoStack = [];
 
 const STYLE_NUM = ['fontSize', 'outlineWidth', 'shadowOpacity', 'shadowOffset',
@@ -40,7 +42,9 @@ $('toastClose').onclick = () => { $('toast').hidden = true; };
 
 /* ---------------------------------------------------------------- undo */
 function snapshot() {
-  undoStack.push(JSON.stringify({ style: doc.style, captions: doc.captions }));
+  undoStack.push(JSON.stringify({
+    style: doc.style, captions: doc.captions, transform: doc.transform,
+  }));
   if (undoStack.length > 60) undoStack.shift();
 }
 function undo() {
@@ -49,9 +53,191 @@ function undo() {
   const state = JSON.parse(prev);
   doc.style = state.style;
   doc.captions = state.captions;
+  if (state.transform) doc.transform = state.transform;
   fillStyle();
+  fillFrame();
+  syncCanvas();
   buildRows();
   markDirty();
+}
+
+/* ---------------------------------------------------------------- transform
+ *
+ * Order is trim → crop → rotate, matching config.default_transform() and
+ * renderer.source_chain() in Python. Crop is in source pixels on the unrotated
+ * frame — the frame you're looking at when you draw the box.
+ *
+ * Caption x/y are in OUTPUT pixels, so the canvas is the output frame and the
+ * existing layout maths needs no idea any of this happened. Caption times stay
+ * in source seconds; the trim is applied when rendering and exporting, so
+ * moving it never rewrites the transcript.
+ */
+function tf() {
+  if (!doc.transform) {
+    doc.transform = {
+      trim: { start: 0, end: null },
+      rotate: 0,
+      crop: { x: 0, y: 0, w: doc.source.width, h: doc.source.height },
+    };
+  }
+  return doc.transform;
+}
+
+function cropRect() {
+  const c = tf().crop, W = doc.source.width, H = doc.source.height;
+  const x = Math.max(0, Math.min(Math.round(c.x), W - 2));
+  const y = Math.max(0, Math.min(Math.round(c.y), H - 2));
+  return {
+    x, y,
+    w: Math.max(2, Math.min(Math.round(c.w), W - x)),
+    h: Math.max(2, Math.min(Math.round(c.h), H - y)),
+  };
+}
+
+function outputSize() {
+  const c = cropRect();
+  return (tf().rotate % 180) ? [c.h, c.w] : [c.w, c.h];
+}
+
+function trimWindow() {
+  const dur = doc.source.duration || 0;
+  const t = tf().trim || {};
+  const start = Math.max(0, Math.min(+t.start || 0, dur));
+  const raw = (t.end === null || t.end === undefined || t.end === '') ? dur : +t.end;
+  return [start, Math.max(start + 0.05, Math.min(raw, dur))];
+}
+
+/* Caption positions are in output pixels, so changing the output frame would
+   strand them outside it — a crop to 540 wide leaves an x of 960 off the edge,
+   and the caption silently disappears from the render. Rescale them with the
+   frame instead, so they keep roughly the spot they were placed in.
+   Font size is deliberately left alone; it's one control away and compounding
+   it across repeated edits does more harm than good. */
+function remapPositions(oldW, oldH) {
+  const [w, h] = outputSize();
+  if (!oldW || !oldH || (oldW === w && oldH === h)) return;
+  const sx = w / oldW, sy = h / oldH;
+  const move = target => {
+    if (target.x !== undefined && target.x !== null) target.x = Math.round(target.x * sx);
+    if (target.y !== undefined && target.y !== null) target.y = Math.round(target.y * sy);
+  };
+  move(doc.style);
+  doc.captions.forEach(move);
+  fillStyle();
+  buildRows();
+}
+
+/* Even numbers only: libx264 refuses odd dimensions in yuv420p, and finding
+   that out three minutes into a render is a poor use of anyone's afternoon. */
+function setCrop(x, y, w, h) {
+  const even = v => Math.max(2, Math.round(v / 2) * 2);
+  const W = doc.source.width, H = doc.source.height;
+  const c = tf().crop;
+  c.w = Math.min(even(w), W);
+  c.h = Math.min(even(h), H);
+  c.x = Math.max(0, Math.min(even(x), W - c.w));
+  c.y = Math.max(0, Math.min(even(y), H - c.h));
+  fillFrame();
+  syncCanvas();
+  markDirty();
+}
+
+function setTrim(start, end) {
+  const t = tf().trim || (tf().trim = { start: 0, end: null });
+  const dur = doc.source.duration || 0;
+  const currentEnd = (t.end === null || t.end === undefined) ? dur : +t.end;
+  if (start !== null) t.start = Math.max(0, Math.min(start, currentEnd - 0.05));
+  if (end !== null) t.end = Math.min(dur, Math.max(end, (+t.start || 0) + 0.05));
+  fillFrame();
+  markDirty();
+}
+
+/* The canvas has to fit the height the layout left it, and CSS can't do it on
+   its own: `.stage` shrink-wraps the canvas so the canvas can be covered by the
+   video behind it, which leaves `.stage` with an indefinite height, against
+   which a percentage max-height resolves to nothing. So cap it in pixels. */
+function fitStage() {
+  const wrap = document.querySelector('.stagewrap');
+  if (!wrap) return;
+  const room = wrap.clientHeight;
+  canvas.style.maxHeight = room > 0 ? `${room}px` : '';
+}
+
+/* In crop mode the canvas shows the whole uncropped source — you cannot choose
+   a crop while looking at the result of one. */
+function syncCanvas() {
+  if (cropMode) {
+    canvas.width = doc.source.width;
+    canvas.height = doc.source.height;
+  } else {
+    const [w, h] = outputSize();
+    canvas.width = w;
+    canvas.height = h;
+  }
+  fitStage();
+}
+
+window.addEventListener('resize', fitStage);
+
+function setCropMode(on) {
+  cropMode = !!on;
+  $('stage').classList.toggle('cropping', cropMode);
+  $('btnCropMode').textContent = cropMode ? 'Done' : 'Adjust';
+  $('hintDefault').hidden = cropMode;
+  $('hintCrop').hidden = !cropMode;
+  drag = null;
+  syncCanvas();
+}
+
+function drawFrame() {
+  const c = cropRect(), [ow, oh] = outputSize(), rot = tf().rotate;
+  ctx.save();
+  // Mirrors transpose=1 (90° clockwise) / transpose=2 (counter-clockwise).
+  if (rot === 90) { ctx.translate(ow, 0); ctx.rotate(Math.PI / 2); }
+  else if (rot === 180) { ctx.translate(ow, oh); ctx.rotate(Math.PI); }
+  else if (rot === 270) { ctx.translate(0, oh); ctx.rotate(-Math.PI / 2); }
+  try { ctx.drawImage(video, c.x, c.y, c.w, c.h, 0, 0, c.w, c.h); } catch (_) {}
+  ctx.restore();
+}
+
+function cropHandles(c) {
+  return [
+    { id: 'nw', x: c.x, y: c.y },
+    { id: 'n', x: c.x + c.w / 2, y: c.y },
+    { id: 'ne', x: c.x + c.w, y: c.y },
+    { id: 'e', x: c.x + c.w, y: c.y + c.h / 2 },
+    { id: 'se', x: c.x + c.w, y: c.y + c.h },
+    { id: 's', x: c.x + c.w / 2, y: c.y + c.h },
+    { id: 'sw', x: c.x, y: c.y + c.h },
+    { id: 'w', x: c.x, y: c.y + c.h / 2 },
+  ];
+}
+
+function drawCropUI() {
+  const c = cropRect(), W = canvas.width, H = canvas.height;
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.58)';
+  ctx.beginPath();
+  ctx.rect(0, 0, W, H);
+  ctx.rect(c.x, c.y, c.w, c.h);
+  ctx.fill('evenodd');
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.32)';
+  ctx.lineWidth = Math.max(1, W / 1400);
+  for (let i = 1; i < 3; i++) {
+    const gx = c.x + c.w * i / 3, gy = c.y + c.h * i / 3;
+    ctx.beginPath(); ctx.moveTo(gx, c.y); ctx.lineTo(gx, c.y + c.h); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(c.x, gy); ctx.lineTo(c.x + c.w, gy); ctx.stroke();
+  }
+
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = Math.max(2, W / 700);
+  ctx.strokeRect(c.x, c.y, c.w, c.h);
+
+  const r = Math.max(8, W / 130);
+  ctx.fillStyle = '#fff';
+  cropHandles(c).forEach(h => ctx.fillRect(h.x - r / 2, h.y - r / 2, r, r));
+  ctx.restore();
 }
 
 /* ---------------------------------------------------------------- layout */
@@ -149,12 +335,22 @@ function activeAt(t) {
 }
 
 function paint() {
-  if (!doc) return;
+  if (!doc) return requestAnimationFrame(paint);
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   const t = video.currentTime;
-  const idx = drag ? drag.idx : activeAt(t);
-  if (idx >= 0) drawCaption(doc.captions[idx]);
-  if (idx !== activeIdx) { activeIdx = idx; highlight(); }
+
+  if (cropMode) {
+    try { ctx.drawImage(video, 0, 0, canvas.width, canvas.height); } catch (_) {}
+    drawCropUI();
+  } else {
+    drawFrame();
+    const idx = (drag && drag.idx !== undefined) ? drag.idx : activeAt(t);
+    if (idx >= 0) drawCaption(doc.captions[idx]);
+    if (idx !== activeIdx) { activeIdx = idx; highlight(); }
+  }
+
+  syncMusic();
+
   const dur = video.duration || doc.source.duration || 0;
   $('clock').textContent = `${t.toFixed(2)} / ${dur.toFixed(2)}`;
   if (dur) $('scrub').value = Math.round((t / dur) * 1000);
@@ -190,12 +386,227 @@ function bindStyle() {
   }));
   document.querySelectorAll('[data-place]').forEach(btn => btn.addEventListener('click', () => {
     snapshot();
-    const h = doc.source.height;
+    const h = outputSize()[1];
     const spot = { top: 0.045, middle: 0.45, bottom: 0.82 }[btn.dataset.place];
     doc.style.y = Math.round(h * spot);
     $('y').value = doc.style.y;
     markDirty();
   }));
+}
+
+/* ---------------------------------------------------------------- audio
+ *
+ * The preview mixes the same two sources the renderer does: the video's own
+ * audio at `originalVolume`, and a music bed laid against the *output*
+ * timeline — so it starts where the trim starts, not where the source does.
+ */
+const musicEl = $('music');
+let musicPlayWarned = false;   // one warning per session, not one per frame
+
+function audio() {
+  if (!doc.audio) doc.audio = { originalVolume: 1, music: null };
+  return doc.audio;
+}
+
+/* Shows the level as a percentage, and calls out silence explicitly. "Why can't
+   I hear the music" has exactly one common answer, and it should be readable
+   without opening a console. */
+function showLevel(id, value) {
+  const out = $(id);
+  if (!out) return;
+  const pct = Math.round((+value || 0) * 100);
+  out.textContent = pct === 0 ? 'silent' : `${pct}%`;
+  out.classList.toggle('silent', pct === 0 || pct < 5);
+}
+
+function applyLevels() {
+  const a = audio();
+  video.volume = Math.max(0, Math.min(1, +a.originalVolume || 0));
+  // The <audio> element can't exceed 1.0; the render honours the real number,
+  // so a boost above 1 previews at unity rather than silently clipping here.
+  musicEl.volume = a.music ? Math.max(0, Math.min(1, +a.music.volume || 0)) : 0;
+  musicEl.loop = !!(a.music && a.music.loop);
+  showLevel('origVolumeOut', a.originalVolume);
+  showLevel('musicVolumeOut', a.music ? a.music.volume : 0);
+}
+
+/* Keeps the bed lined up with the playhead without seeking every frame — a
+   constant stream of seeks makes the audio stutter and never settles. */
+function syncMusic() {
+  const a = audio();
+  if (!a.music) { if (!musicEl.paused) musicEl.pause(); return; }
+  const [start, end] = trimWindow();
+  const t = video.currentTime;
+  const inside = t >= start - 0.01 && t <= end;
+
+  if (!inside || video.paused) {
+    if (!musicEl.paused) musicEl.pause();
+    return;
+  }
+  let want = t - start;
+  if (a.music.loop && musicEl.duration > 0.1) want %= musicEl.duration;
+  if (Math.abs(musicEl.currentTime - want) > 0.3 && Number.isFinite(want)) {
+    musicEl.currentTime = Math.max(0, want);
+  }
+  // Don't swallow the rejection. Browsers block audible playback without a user
+  // gesture, and a silent catch turns that into "the music feature is broken".
+  if (musicEl.paused) {
+    musicEl.play().catch(err => {
+      if (musicPlayWarned) return;
+      musicPlayWarned = true;
+      status('music blocked by the browser — click the video, then Play', 'bad');
+      toast(`The browser refused to start the music: ${err.name}.\n\n`
+          + 'Audible playback needs a click on the page first. Click anywhere '
+          + 'on the video and press Play again.');
+    });
+  }
+}
+
+/* paint() drives this every frame for smoothness, but requestAnimationFrame is
+   suspended while the tab is in the background — and the <video> keeps playing
+   regardless. Without a second, timer-driven caller the bed silently stops (or
+   never starts) the moment you switch tabs. setInterval keeps running. */
+setInterval(() => { if (doc) syncMusic(); }, 250);
+
+function fillAudio() {
+  const a = audio();
+  $('origVolume').value = a.originalVolume;
+  $('muteOriginal').checked = +a.originalVolume === 0;
+  const has = !!a.music;
+  document.querySelectorAll('[data-music]').forEach(el => { el.hidden = !has; });
+  $('musicName').textContent = has
+    ? `${a.music.file} — plays from the trim start.`
+    : 'No music added.';
+  if (has) {
+    $('musicVolume').value = a.music.volume;
+    $('musicLoop').checked = !!a.music.loop;
+    $('musicFadeIn').value = a.music.fadeIn ?? 0;
+    $('musicFadeOut').value = a.music.fadeOut ?? 0;
+    if (!musicEl.src) musicEl.src = '/music?v=' + Date.now();
+  } else {
+    musicEl.removeAttribute('src');
+    musicEl.load();
+  }
+  applyLevels();
+}
+
+function bindAudio() {
+  $('origVolume').addEventListener('input', () => {
+    audio().originalVolume = +$('origVolume').value;
+    $('muteOriginal').checked = +$('origVolume').value === 0;
+    applyLevels(); markDirty();
+  });
+  $('muteOriginal').addEventListener('change', () => {
+    const a = audio();
+    // Remember the level being muted, so unmuting doesn't guess.
+    if ($('muteOriginal').checked) { a._was = a.originalVolume || 1; a.originalVolume = 0; }
+    else { a.originalVolume = a._was || 1; }
+    $('origVolume').value = a.originalVolume;
+    applyLevels(); markDirty();
+  });
+
+  $('btnPickMusic').onclick = () => $('musicFile').click();
+  $('musicFile').addEventListener('change', async () => {
+    const file = $('musicFile').files[0];
+    if (!file) return;
+    status('uploading music…', 'busy');
+    try {
+      const response = await fetch('/api/music', {
+        method: 'POST',
+        headers: { 'X-Filename': file.name, 'content-type': 'application/octet-stream' },
+        body: await file.arrayBuffer(),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      const payload = await response.json();
+      audio().music = payload.music;
+      musicEl.src = '/music?v=' + Date.now();
+      fillAudio();
+      status(`music added: ${payload.originalName}`, 'ok');
+    } catch (err) {
+      status('music upload failed', 'bad');
+      toast(String(err));
+    }
+    $('musicFile').value = '';
+  });
+
+  $('btnMusicRemove').onclick = async () => {
+    if (!audio().music) return;
+    await fetch('/api/music/remove', { method: 'POST' });
+    audio().music = null;
+    fillAudio();
+    status('music removed', 'ok');
+  };
+
+  $('musicVolume').addEventListener('input', () => {
+    audio().music.volume = +$('musicVolume').value; applyLevels(); markDirty();
+  });
+  $('musicLoop').addEventListener('change', () => {
+    audio().music.loop = $('musicLoop').checked; applyLevels(); markDirty();
+  });
+  ['musicFadeIn', 'musicFadeOut'].forEach(id =>
+    $(id).addEventListener('input', () => {
+      audio().music[id === 'musicFadeIn' ? 'fadeIn' : 'fadeOut'] = +$(id).value;
+      markDirty();
+    }));
+}
+
+/* ---------------------------------------------------------------- frame ui */
+function fillFrame() {
+  const c = cropRect(), [ow, oh] = outputSize(), [start, end] = trimWindow();
+  $('cropX').value = c.x; $('cropY').value = c.y;
+  $('cropW').value = c.w; $('cropH').value = c.h;
+  $('rotateLabel').textContent = `${tf().rotate}°`;
+  $('trimStart').value = +start.toFixed(2);
+  $('trimEnd').value = +end.toFixed(2);
+  $('outInfo').textContent =
+    `Output ${ow} × ${oh} · ${(end - start).toFixed(2)}s. Caption X/Y are in these pixels.`;
+
+  const dur = doc.source.duration || 1;
+  $('trimKeep').style.left = `${(start / dur) * 100}%`;
+  $('trimKeep').style.width = `${((end - start) / dur) * 100}%`;
+}
+
+function bindFrame() {
+  document.querySelectorAll('[data-rotate]').forEach(btn => btn.addEventListener('click', () => {
+    snapshot();
+    const before = outputSize();
+    tf().rotate = ((tf().rotate + Number(btn.dataset.rotate)) % 360 + 360) % 360;
+    remapPositions(...before);
+    fillFrame();
+    syncCanvas();
+    markDirty();
+  }));
+
+  ['cropX', 'cropY', 'cropW', 'cropH'].forEach(id =>
+    $(id).addEventListener('change', () => {
+      snapshot();
+      const before = outputSize();
+      setCrop(+$('cropX').value, +$('cropY').value, +$('cropW').value, +$('cropH').value);
+      remapPositions(...before);
+    }));
+
+  $('btnCropMode').onclick = () => setCropMode(!cropMode);
+  $('btnCropReset').onclick = () => {
+    snapshot();
+    const before = outputSize();
+    setCrop(0, 0, doc.source.width, doc.source.height);
+    remapPositions(...before);
+  };
+
+  $('trimStart').addEventListener('change', () => {
+    snapshot(); setTrim(+$('trimStart').value, null);
+  });
+  $('trimEnd').addEventListener('change', () => {
+    snapshot(); setTrim(null, +$('trimEnd').value);
+  });
+  $('btnTrimIn').onclick = () => { snapshot(); setTrim(video.currentTime, null); };
+  $('btnTrimOut').onclick = () => { snapshot(); setTrim(null, video.currentTime); };
+  $('btnTrimReset').onclick = () => {
+    snapshot();
+    tf().trim = { start: 0, end: null };
+    fillFrame();
+    markDirty();
+  };
 }
 
 /* ---------------------------------------------------------------- table */
@@ -301,7 +712,58 @@ function toVideoCoords(event) {
   return { x: (event.clientX - rect.left) * scale, y: (event.clientY - rect.top) * scale };
 }
 
+function beginCropDrag(event) {
+  const point = toVideoCoords(event);
+  const box = cropRect();
+  const reach = Math.max(20, canvas.width / 55);
+  const near = cropHandles(box)
+    .map(h => ({ h, d: Math.hypot(h.x - point.x, h.y - point.y) }))
+    .filter(o => o.d <= reach)
+    .sort((a, b) => a.d - b.d)[0];
+
+  snapshot();
+  // Captured once per gesture, not per move — remapping on every pointermove
+  // would compound the rescale and send the captions into orbit.
+  cropSizeBefore = outputSize();
+  // Handles win over the body — they sit on the border, where the two regions
+  // overlap, and grabbing an edge should always mean resize.
+  if (near) drag = { crop: near.h.id, from: point, box };
+  else if (point.x >= box.x && point.x <= box.x + box.w &&
+           point.y >= box.y && point.y <= box.y + box.h) {
+    drag = { crop: 'move', from: point, box };
+  } else {
+    drag = { crop: 'new', from: point, box };
+  }
+  canvas.setPointerCapture(event.pointerId);
+}
+
+function moveCropDrag(event) {
+  const point = toVideoCoords(event);
+  const W = doc.source.width, H = doc.source.height;
+  const b = drag.box, id = drag.crop;
+  const dx = point.x - drag.from.x, dy = point.y - drag.from.y;
+  const MIN = 16;
+  let { x, y, w, h } = b;
+
+  if (id === 'move') {
+    x = Math.max(0, Math.min(b.x + dx, W - b.w));
+    y = Math.max(0, Math.min(b.y + dy, H - b.h));
+  } else if (id === 'new') {
+    x = Math.max(0, Math.min(drag.from.x, point.x));
+    y = Math.max(0, Math.min(drag.from.y, point.y));
+    w = Math.min(Math.abs(point.x - drag.from.x), W - x);
+    h = Math.min(Math.abs(point.y - drag.from.y), H - y);
+  } else {
+    if (id.includes('w')) { const nx = Math.max(0, Math.min(b.x + dx, b.x + b.w - MIN)); w = b.x + b.w - nx; x = nx; }
+    if (id.includes('e')) { w = Math.max(MIN, Math.min(b.w + dx, W - b.x)); }
+    if (id.includes('n')) { const ny = Math.max(0, Math.min(b.y + dy, b.y + b.h - MIN)); h = b.y + b.h - ny; y = ny; }
+    if (id.includes('s')) { h = Math.max(MIN, Math.min(b.h + dy, H - b.y)); }
+  }
+  setCrop(x, y, Math.max(MIN, w), Math.max(MIN, h));
+}
+
 canvas.addEventListener('pointerdown', event => {
+  if (cropMode) return beginCropDrag(event);
   const idx = activeAt(video.currentTime);
   if (idx < 0) return;
   const point = toVideoCoords(event);
@@ -317,6 +779,7 @@ canvas.addEventListener('pointerdown', event => {
 
 canvas.addEventListener('pointermove', event => {
   if (!drag) return;
+  if (drag.crop) return moveCropDrag(event);
   const point = toVideoCoords(event);
   const nx = Math.round(drag.x0 + point.x - drag.from.x);
   const ny = Math.round(drag.y0 + point.y - drag.from.y);
@@ -331,12 +794,17 @@ canvas.addEventListener('pointermove', event => {
 });
 
 ['pointerup', 'pointercancel'].forEach(type =>
-  canvas.addEventListener(type, () => { drag = null; canvas.classList.remove('dragging'); }));
+  canvas.addEventListener(type, () => {
+    if (drag && drag.crop && cropSizeBefore) remapPositions(...cropSizeBefore);
+    cropSizeBefore = null;
+    drag = null;
+    canvas.classList.remove('dragging');
+  }));
 
 /* ---------------------------------------------------------------- transport */
-$('btnPlay').onclick = () => video.paused ? video.play() : video.pause();
+$('btnPlay').onclick = () => { musicPlayWarned = false; video.paused ? video.play() : video.pause(); };
 video.addEventListener('play', () => { $('btnPlay').textContent = 'Pause'; });
-video.addEventListener('pause', () => { $('btnPlay').textContent = 'Play'; });
+video.addEventListener('pause', () => { $('btnPlay').textContent = 'Play'; musicEl.pause(); });
 $('scrub').addEventListener('input', () => {
   if (video.duration) video.currentTime = ($('scrub').value / 1000) * video.duration;
 });
@@ -350,6 +818,7 @@ document.addEventListener('keydown', event => {
     event.preventDefault(); return save();
   }
   if (typing) return;
+  if (event.code === 'Escape' && cropMode) { event.preventDefault(); return setCropMode(false); }
   if (event.code === 'Space') { event.preventDefault(); video.paused ? video.play() : video.pause(); }
   if (event.code === 'ArrowLeft') { event.preventDefault(); video.currentTime = Math.max(0, video.currentTime - 1); }
   if (event.code === 'ArrowRight') { event.preventDefault(); video.currentTime += 1; }
@@ -410,6 +879,9 @@ async function save() {
 async function reload() {
   doc = await (await fetch('/api/project')).json();
   fillStyle();
+  fillFrame();
+  fillAudio();
+  syncCanvas();
   buildRows();
   showHeader();
 }
@@ -476,8 +948,9 @@ function showHeader() {
   const langs = doc.language || {};
   const name = code => (meta.languages && meta.languages[code]) || code || '?';
   $('langs').textContent = `${name(langs.source)} → ${name(langs.target)}`;
+  const [ow, oh] = outputSize();
   $('dims').textContent =
-    `Coordinates are in video pixels (${doc.source.width} × ${doc.source.height}). Y is the top of the text block.`;
+    `Coordinates are in output pixels (${ow} × ${oh}). Y is the top of the text block.`;
 }
 
 function fillSelect(select, values, selected) {
@@ -498,8 +971,8 @@ function fillSelect(select, values, selected) {
   ]);
   const fonts = await (await fetch('/api/fonts')).json();
 
-  canvas.width = doc.source.width;
-  canvas.height = doc.source.height;
+  tf();
+  syncCanvas();
 
   fillSelect($('fontFamily'), fonts.families.map(f => [f, f]), doc.style.fontFamily);
   fillSelect($('targetLang'), Object.entries(meta.languages), (doc.language || {}).target);
@@ -508,6 +981,10 @@ function fillSelect(select, values, selected) {
 
   fillStyle();
   bindStyle();
+  fillFrame();
+  bindFrame();
+  fillAudio();
+  bindAudio();
   buildRows();
   showHeader();
   status('ready');
